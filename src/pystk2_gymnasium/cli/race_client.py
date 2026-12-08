@@ -411,6 +411,9 @@ def _create_env(args, agent_specs):
         num_kart=args.num_karts,
         render_mode=render_mode,
         laps=args.laps,
+        projectile_range=args.projectile_range,
+        projectile_forward_only=args.projectile_forward_only,
+        projectile_line_of_sight=args.projectile_line_of_sight,
     )
     if args.max_paths is not None:
         env_kwargs["max_paths"] = args.max_paths

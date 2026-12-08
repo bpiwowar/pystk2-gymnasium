@@ -164,7 +164,7 @@ class Phase(Enum):
 
 
 @functools.lru_cache
-def kart_observation_space(use_ai: bool):
+def kart_observation_space(use_ai: bool, *, include_projectiles: bool = False):
     space = spaces.Dict(
         {
             "kart_type": spaces.Text(min_length=1, max_length=32),
@@ -217,6 +217,15 @@ def kart_observation_space(use_ai: bool):
         }
     )
 
+    if include_projectiles:
+        for key in ("projectiles_position", "projectiles_velocity"):
+            space[key] = spaces.Sequence(
+                spaces.Box(-np.inf, np.inf, shape=(3,), dtype=np.float32)
+            )
+        space["projectiles_type"] = spaces.Sequence(
+            spaces.Discrete(max_enum_value(pystk2.Powerup))
+        )
+
     if use_ai:
         space["action"] = kart_action_space()
 
@@ -251,7 +260,33 @@ def get_action(action: STKAction):
     )
 
 
+def projectile_observation(
+    projectiles, kart, kart_ix, radius, forward_only, line_of_sight
+):
+    """Nearby shots, nearest first, expressed in the observing kart's frame."""
+    shots = []
+    for shot in projectiles:
+        if line_of_sight and not shot.line_of_sight[kart_ix]:
+            continue
+        offset = shot.location - kart.location
+        distance_sq = np.dot(offset, offset)
+        if distance_sq > radius * radius:
+            continue
+        position = rotate(offset, kart.rotation)
+        if forward_only and position[2] < 0:
+            continue
+        velocity = rotate(shot.velocity - kart.velocity, kart.rotation)
+        shots.append((distance_sq, position, velocity, shot.type.value))
+    shots.sort(key=lambda row: row[0])
+    return {
+        "projectiles_position": tuple(row[1] for row in shots),
+        "projectiles_velocity": tuple(row[2] for row in shots),
+        "projectiles_type": tuple(row[3] for row in shots),
+    }
+
+
 class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
+    projectile_line_of_sight: bool = False
     metadata = {"render_modes": ["human"]}
 
     #: List of available tracks
@@ -289,6 +324,9 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         num_cameras: int = 0,
         graphics_config=None,
         step_size: float = None,
+        projectile_range: Optional[float] = None,
+        projectile_forward_only: bool = False,
+        projectile_line_of_sight: bool = False,
     ):
         """Creates a new race
 
@@ -305,10 +343,30 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         :param num_cameras: Number of race cameras (default 0, max 8)
         :param graphics_config: Optional pystk2.GraphicsConfig to use instead
             of the default derived from render_mode
+        :param projectile_range: Observe projectiles within this radius in metres (default off).
+        :param projectile_forward_only: Exclude shots behind the observing kart.
+        :param projectile_line_of_sight: Exclude shots occluded by the track collision mesh.
         :param step_size: Simulation time per physics tick in seconds.
             Defaults to the pystk2 default (0.1s).
         """
         super().__init__()
+
+        if projectile_range is None:
+            if projectile_forward_only or projectile_line_of_sight:
+                raise ValueError(
+                    "Projectile visibility filters require projectile_range"
+                )
+        elif not np.isfinite(projectile_range) or projectile_range <= 0:
+            raise ValueError(
+                "projectile_range must be a positive finite radius in metres"
+            )
+        elif not hasattr(pystk2.WorldState, "projectiles"):
+            raise ValueError(
+                "projectile_range requires a PySTK2 build with WorldState.projectiles"
+            )
+        self.projectile_range = projectile_range
+        self.projectile_forward_only = projectile_forward_only
+        self.projectile_line_of_sight = projectile_line_of_sight
 
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
@@ -374,7 +432,10 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         full lap in one step), and it is never decremented when the kart goes
         back across the line (so reversing behind the line jumps by one lap).
         """
-        self.world = self._stk.get_world()
+        if self.projectile_line_of_sight:
+            self.world = self._stk.get_world(projectile_line_of_sight=True)
+        else:
+            self.world = self._stk.get_world()
         track_length = self.track.length
         down_track = [kart.distance_down_track for kart in self.world.karts]
 
@@ -517,6 +578,18 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
                 }
             }
 
+        if self.projectile_range is not None:
+            obs.update(
+                projectile_observation(
+                    self.world.projectiles,
+                    kart,
+                    kart_ix,
+                    self.projectile_range,
+                    self.projectile_forward_only,
+                    self.projectile_line_of_sight,
+                )
+            )
+
         # --- Path indices from cache ---
         path_indices = self.path_cache.get_path_indices(path_ix, self.max_paths)
 
@@ -618,7 +691,9 @@ class STKRaceEnv(BaseSTKRaceEnv):
 
         # We have 4 actions, corresponding to "right", "up", "left", "down"
         self.action_space = kart_action_space()
-        self.observation_space = kart_observation_space(self.agent.use_ai)
+        self.observation_space = kart_observation_space(
+            self.agent.use_ai, include_projectiles=self.projectile_range is not None
+        )
 
     def reset(
         self,
@@ -710,7 +785,9 @@ class STKRaceMultiEnv(BaseSTKRaceEnv):
         )
         self.observation_space = spaces.Dict(
             {
-                str(ix): kart_observation_space(agent.use_ai)
+                str(ix): kart_observation_space(
+                    agent.use_ai, include_projectiles=self.projectile_range is not None
+                )
                 for ix, agent in enumerate(self.agents)
             }
         )

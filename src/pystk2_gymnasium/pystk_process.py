@@ -16,7 +16,7 @@ class STKInterface(Protocol):
         """Creates a new race and steps until the first move."""
         ...
 
-    def get_world(self) -> pystk2.WorldState:
+    def get_world(self, *, projectile_line_of_sight: bool = False) -> pystk2.WorldState:
         """Get the current world state."""
         ...
 
@@ -90,10 +90,10 @@ class DirectSTKInterface:
         track.update()
         return track
 
-    def get_world(self) -> pystk2.WorldState:
+    def get_world(self, **update_options) -> pystk2.WorldState:
         if self.world is None:
             raise RuntimeError("Cannot get world state since race has not been started")
-        self.world.update()
+        self.world.update(**update_options)
         return self.world
 
     def race_step(self, *args):
@@ -173,10 +173,10 @@ class PySTKRemoteProcess:
         track.update()
         return track
 
-    def get_world(self):
+    def get_world(self, **update_options):
         if self.world is None:
             return Exception("Cannot get world state since race has not been started")
-        self.world.update()
+        self.world.update(**update_options)
         return self.world
 
     def race_step(self, *args):
