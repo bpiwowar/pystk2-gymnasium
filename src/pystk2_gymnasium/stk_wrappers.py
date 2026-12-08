@@ -43,11 +43,16 @@ class PolarObservations(gym.ObservationWrapper):
             angle_zy = np.arctan2(v[1], v[2])
             v[:] = angle_zx, angle_zy, distance
 
-        for key in PolarObservations.KEYS:
+        keys = PolarObservations.KEYS
+        if "projectiles_position" in obs:
+            keys = [*keys, "projectiles_position"]
+        for key in keys:
             v = obs[key]
 
             is_tuple = False
             if isinstance(v, tuple):
+                if not v:
+                    continue
                 is_tuple = True
                 v = np.stack(v)
             distance = np.linalg.norm(v, axis=1)
@@ -68,11 +73,13 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         state_items=5,
         state_karts=5,
         state_paths=5,
+        state_projectiles=5,
         add_mask=False,
         **kwargs,
     ):
         """A simpler race environment with fixed width data
 
+        :param state_projectiles: Maximum number of nearby shots when enabled.
         :param state_items: The number of items, defaults to 5
         :param state_karts: The number of karts, defaults to 5
         """
@@ -81,6 +88,7 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         self.state_items = state_items
         self.state_karts = state_karts
         self.state_paths = state_paths
+        self.state_projectiles = state_projectiles
 
         # Override some keys in the observation space
         self._observation_space = space = copy.deepcopy(self.env.observation_space)
@@ -108,6 +116,19 @@ class ConstantSizedObservations(gym.ObservationWrapper):
             -float("inf"), float("inf"), shape=(self.state_karts, 3)
         )
 
+        if "projectiles_type" in space.spaces:
+            for key in ("projectiles_position", "projectiles_velocity"):
+                space[key] = spaces.Box(
+                    -np.inf, np.inf, shape=(state_projectiles, 3), dtype=np.float32
+                )
+            space["projectiles_type"] = spaces.MultiDiscrete(
+                [max_enum_value(pystk2.Powerup)] * state_projectiles
+            )
+            if add_mask:
+                space["projectiles_mask"] = spaces.Box(
+                    0, 1, shape=(state_projectiles,), dtype=np.int8
+                )
+
         self.add_mask = add_mask
         if add_mask:
             space["paths_mask"] = spaces.Box(
@@ -124,6 +145,9 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         value = state[name]
         space = self.observation_space[name]
 
+        if len(value) == 0:
+            state[name] = np.full(space.shape, default_value, dtype=space.dtype)
+            return
         value = np.stack(value)
         assert space.shape[1:] == value.shape[1:], (
             f"Shape mismatch for {name}: {space.shape} vs {value.shape}"
@@ -157,6 +181,18 @@ class ConstantSizedObservations(gym.ObservationWrapper):
             state["paths_mask"] = mask(len(state["paths_width"]), self.state_paths)
             state["items_mask"] = mask(len(state["items_type"]), self.state_items)
             state["karts_mask"] = mask(len(state["karts_position"]), self.state_karts)
+
+        if "projectiles_type" in state:
+            if self.add_mask:
+                state["projectiles_mask"] = mask(
+                    len(state["projectiles_type"]), self.state_projectiles
+                )
+            for key in (
+                "projectiles_position",
+                "projectiles_velocity",
+                "projectiles_type",
+            ):
+                self.make_tensor(state, key)
 
         # Ensures that the size of observations is constant
         self.make_tensor(state, "paths_distance")

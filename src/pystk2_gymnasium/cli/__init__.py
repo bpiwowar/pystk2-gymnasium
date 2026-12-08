@@ -310,6 +310,24 @@ def main():
         help="Stop the race after this many karts have finished (default: all)",
     )
 
+    for race_command in (race_parser, client_parser):
+        race_command.add_argument(
+            "--projectile-range",
+            type=float,
+            metavar="METRES",
+            help="Observe projectiles within this radius (default off)",
+        )
+        race_command.add_argument(
+            "--projectile-forward-only",
+            action="store_true",
+            help="Exclude projectiles behind the observing kart",
+        )
+        race_command.add_argument(
+            "--projectile-line-of-sight",
+            action="store_true",
+            help="Exclude projectiles occluded by the track collision mesh",
+        )
+
     args = parser.parse_args()
 
     # Configure logging

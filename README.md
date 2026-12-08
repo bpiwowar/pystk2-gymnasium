@@ -63,6 +63,23 @@ After importing `pystk2_gymnasium`, the following environments are available:
     - `difficulty` is the difficulty of the AI bots (lowest 0 to highest 2,
       default to 2)
 
+To observe moving projectiles in a single- or multi-kart race, pass
+`projectile_range=40` to `gym.make` for a 40-metre radius. The default
+(`None`) keeps the existing observation space. With a radius set, shots in
+all directions are reported. Add `projectile_forward_only=True` for the
+front half-space or `projectile_line_of_sight=True` to require a clear ray
+through the static track collision mesh. The filters can be combined. The
+sightline check runs headless and ignores karts, moving objects and visual
+scenery outside that mesh. These options require PySTK2's
+`WorldState.projectiles`.
+
+The `race` and `race-client` commands accept `--projectile-range METRES`,
+`--projectile-forward-only` and `--projectile-line-of-sight`.
+`ConstantSizedObservations` keeps the nearest `state_projectiles` (default 5),
+zero-pads empty slots and adds `projectiles_mask` when `add_mask=True`.
+`PolarObservations` converts shot positions to angles and distance.
+Relative velocities retain their Cartesian components.
+
 Some environments are created using wrappers (see below for wrapper
 documentation),
 - `supertuxkart/simple-v0` (wrappers: `ConstantSizedObservations`) is a
@@ -383,6 +400,12 @@ up):
 - `attachment_time_left`: how much time the attachment will be kept
 - `items_position`: position of the items (3D vectors)
 - `items_type`: type of the item
+- `projectiles_position`, `projectiles_velocity`, `projectiles_type` (opt-in):
+  matching lists of nearby shots, sorted nearest first. Positions are in metres
+  in the kart's frame (X right, Y up, Z forward). Velocity is the projectile's
+  world velocity minus the kart's world velocity, expressed in the same axes in
+  m/s. Types use the existing powerup codes (2 cake, 3 bowling, 5 plunger,
+  8 rubber ball).
 - `jumping`: is the kart jumping
 - `karts_position`: position of other karts, beginning with the ones in front
 - `max_steer_angle` the max angle of the steering (given the current speed)
