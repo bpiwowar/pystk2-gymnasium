@@ -383,6 +383,10 @@ up):
 - `attachment_time_left`: how much time the attachment will be kept
 - `items_position`: position of the items (3D vectors)
 - `items_type`: type of the item
+- `items_available` (opt in with `gym.make(..., include_item_availability=True)`):
+  one flag per item in the same order as `items_position` and `items_type`.
+  A gift box or nitro pickup is 0 during its respawn cooldown and 1 when
+  available. Requires a PySTK2 build exposing `Item.available`.
 - `jumping`: is the kart jumping
 - `karts_position`: position of other karts, beginning with the ones in front
 - `max_steer_angle` the max angle of the steering (given the current speed)

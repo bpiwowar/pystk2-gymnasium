@@ -164,7 +164,7 @@ class Phase(Enum):
 
 
 @functools.lru_cache
-def kart_observation_space(use_ai: bool):
+def kart_observation_space(use_ai: bool, *, include_item_availability: bool = False):
     space = spaces.Dict(
         {
             "kart_type": spaces.Text(min_length=1, max_length=32),
@@ -216,6 +216,9 @@ def kart_observation_space(use_ai: bool):
             ),
         }
     )
+
+    if include_item_availability:
+        space["items_available"] = spaces.Sequence(spaces.Discrete(2))
 
     if use_ai:
         space["action"] = kart_action_space()
@@ -289,6 +292,7 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         num_cameras: int = 0,
         graphics_config=None,
         step_size: float = None,
+        include_item_availability: bool = False,
     ):
         """Creates a new race
 
@@ -307,12 +311,18 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
             of the default derived from render_mode
         :param step_size: Simulation time per physics tick in seconds.
             Defaults to the pystk2 default (0.1s).
+        :param include_item_availability: Report whether each ground item is available.
         """
         super().__init__()
 
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
         self.num_cameras = num_cameras
+        if include_item_availability and not hasattr(pystk2.Item, "available"):
+            raise ValueError(
+                "include_item_availability requires a PySTK2 build with Item.available"
+            )
+        self.include_item_availability = include_item_availability
         self.initialize(render_mode == "human", use_subprocess, graphics_config)
 
         # Setup the variables
@@ -471,20 +481,15 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
             karts_position = np.empty((0, 3), dtype=np.float32)
 
         # --- Items (vectorized) ---
-        if len(self.world.items) > 0:
-            items_locs = np.array(
-                [item.location for item in self.world.items], dtype=np.float32
+        items = self.world.items
+        if items:
+            items_locs = np.array([item.location for item in items], dtype=np.float32)
+            items_position, (order,) = sort_closest_batch(
+                kartview_batch(items_locs), np.arange(len(items))
             )
-            items_type = np.array(
-                [item.type.value for item in self.world.items], dtype=np.int32
-            )
-            items_position = kartview_batch(items_locs)
-            items_position, (items_type,) = sort_closest_batch(
-                items_position, items_type
-            )
+            items = [items[i] for i in order]
         else:
             items_position = np.empty((0, 3), dtype=np.float32)
-            items_type = np.array([], dtype=np.int32)
 
         # --- Distance from center of track ---
         path_node = self.track.path_nodes[path_ix]
@@ -516,6 +521,9 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
                     "steer": np.array([action.steer], dtype=np.float32),
                 }
             }
+
+        if self.include_item_availability:
+            obs["items_available"] = tuple(int(item.available) for item in items)
 
         # --- Path indices from cache ---
         path_indices = self.path_cache.get_path_indices(path_ix, self.max_paths)
@@ -566,7 +574,7 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
             "center_path": np.array(x_orth, dtype=np.float32),
             # Items (kart point of view)
             "items_position": tuple(items_position),
-            "items_type": tuple(items_type),
+            "items_type": tuple(np.int32(item.type.value) for item in items),
             # Other karts (kart point of view)
             "karts_position": tuple(karts_position),
             # Paths
@@ -618,7 +626,9 @@ class STKRaceEnv(BaseSTKRaceEnv):
 
         # We have 4 actions, corresponding to "right", "up", "left", "down"
         self.action_space = kart_action_space()
-        self.observation_space = kart_observation_space(self.agent.use_ai)
+        self.observation_space = kart_observation_space(
+            self.agent.use_ai, include_item_availability=self.include_item_availability
+        )
 
     def reset(
         self,
@@ -710,7 +720,10 @@ class STKRaceMultiEnv(BaseSTKRaceEnv):
         )
         self.observation_space = spaces.Dict(
             {
-                str(ix): kart_observation_space(agent.use_ai)
+                str(ix): kart_observation_space(
+                    agent.use_ai,
+                    include_item_availability=self.include_item_availability,
+                )
                 for ix, agent in enumerate(self.agents)
             }
         )
