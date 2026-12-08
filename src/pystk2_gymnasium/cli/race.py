@@ -637,6 +637,7 @@ def _run_race_inner(args, temp_dirs: list, player_names: list):  # noqa: C901
         num_kart=args.num_karts,
         render_mode=render_mode,
         laps=args.laps,
+        enable_look_back=args.enable_look_back,
     )
     if args.max_paths is not None:
         env_kwargs["max_paths"] = args.max_paths

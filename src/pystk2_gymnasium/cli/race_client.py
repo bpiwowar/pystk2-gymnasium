@@ -411,6 +411,7 @@ def _create_env(args, agent_specs):
         num_kart=args.num_karts,
         render_mode=render_mode,
         laps=args.laps,
+        enable_look_back=args.enable_look_back,
     )
     if args.max_paths is not None:
         env_kwargs["max_paths"] = args.max_paths
