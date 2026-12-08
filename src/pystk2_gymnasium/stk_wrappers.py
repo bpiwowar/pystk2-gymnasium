@@ -104,6 +104,8 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         space["items_type"] = spaces.MultiDiscrete(
             [n_item_types for _ in range(self.state_items)]
         )
+        if "items_available" in space.spaces:
+            space["items_available"] = spaces.MultiDiscrete([2] * self.state_items)
         space["karts_position"] = spaces.Box(
             -float("inf"), float("inf"), shape=(self.state_karts, 3)
         )
@@ -124,6 +126,9 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         value = state[name]
         space = self.observation_space[name]
 
+        if len(value) == 0:
+            state[name] = np.full(space.shape, default_value, dtype=space.dtype)
+            return
         value = np.stack(value)
         assert space.shape[1:] == value.shape[1:], (
             f"Shape mismatch for {name}: {space.shape} vs {value.shape}"
@@ -165,6 +170,8 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         self.make_tensor(state, "paths_end")
         self.make_tensor(state, "items_position")
         self.make_tensor(state, "items_type")
+        if "items_available" in state:
+            self.make_tensor(state, "items_available")
         self.make_tensor(state, "karts_position")
 
         return state
