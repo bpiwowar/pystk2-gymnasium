@@ -8,6 +8,7 @@ import gymnasium as gym
 import numpy as np
 import pystk2
 from gymnasium import spaces
+from typing_extensions import NotRequired
 
 from pystk2_gymnasium.pystk_process import (
     DirectSTKInterface,
@@ -116,8 +117,8 @@ class PathCache:
 
 
 @functools.lru_cache
-def kart_action_space():
-    return spaces.Dict(
+def kart_action_space(*, enable_look_back: bool = False):
+    space = spaces.Dict(
         {
             # Acceleration
             "acceleration": spaces.Box(0, 1, shape=(1,)),
@@ -135,6 +136,9 @@ def kart_action_space():
             "rescue": spaces.Discrete(2),
         }
     )
+    if enable_look_back:
+        space["look_back"] = spaces.Discrete(2)
+    return space
 
 
 class Phase(Enum):
@@ -164,7 +168,7 @@ class Phase(Enum):
 
 
 @functools.lru_cache
-def kart_observation_space(use_ai: bool):
+def kart_observation_space(use_ai: bool, *, enable_look_back: bool = False):
     space = spaces.Dict(
         {
             "kart_type": spaces.Text(min_length=1, max_length=32),
@@ -218,7 +222,7 @@ def kart_observation_space(use_ai: bool):
     )
 
     if use_ai:
-        space["action"] = kart_action_space()
+        space["action"] = kart_action_space(enable_look_back=enable_look_back)
 
     return space
 
@@ -227,9 +231,11 @@ class STKAction(TypedDict):
     # :> Acceleration, between 0 and 1
     acceleration: float
     # :> Steering, between -1 and 1 (but limited by max_steer)
-    steering: float
+    steer: float
     brake: bool
     drift: bool
+    fire: bool
+    look_back: NotRequired[bool]
     nitro: bool
     rescue: bool
 
@@ -239,8 +245,8 @@ def _scalar(v):
     return v.item() if hasattr(v, "item") else v
 
 
-def get_action(action: STKAction):
-    return pystk2.Action(
+def get_action(action: STKAction, *, enable_look_back: bool = False):
+    native = pystk2.Action(
         brake=int(_scalar(action["brake"])) > 0,
         nitro=int(_scalar(action["nitro"])) > 0,
         drift=int(_scalar(action["drift"])) > 0,
@@ -249,6 +255,9 @@ def get_action(action: STKAction):
         steer=float(_scalar(action["steer"])),
         acceleration=float(_scalar(action["acceleration"])),
     )
+    if enable_look_back:
+        native.look_back = bool(_scalar(action.get("look_back", False)))
+    return native
 
 
 class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
@@ -286,6 +295,7 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         laps: int = 1,
         difficulty: int = 2,
         use_subprocess: bool = True,
+        enable_look_back: bool = False,
         num_cameras: int = 0,
         graphics_config=None,
         step_size: float = None,
@@ -302,6 +312,7 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         :param use_subprocess: If True, run STK in a subprocess (default).
             If False, run STK directly in the current process. Use False when
             running inside AsyncVectorEnv workers.
+        :param enable_look_back: Expose the look-back control for directional items.
         :param num_cameras: Number of race cameras (default 0, max 8)
         :param graphics_config: Optional pystk2.GraphicsConfig to use instead
             of the default derived from render_mode
@@ -310,6 +321,11 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
         """
         super().__init__()
 
+        if enable_look_back and not hasattr(pystk2.Action, "look_back"):
+            raise ValueError(
+                "enable_look_back requires a PySTK2 build with Action.look_back"
+            )
+        self.enable_look_back = enable_look_back
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
         self.num_cameras = num_cameras
@@ -516,6 +532,8 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
                     "steer": np.array([action.steer], dtype=np.float32),
                 }
             }
+            if self.enable_look_back:
+                obs["action"]["look_back"] = action.look_back
 
         # --- Path indices from cache ---
         path_indices = self.path_cache.get_path_indices(path_ix, self.max_paths)
@@ -616,9 +634,10 @@ class STKRaceEnv(BaseSTKRaceEnv):
         # Those will be set when the race is setup
         self.kart_ix = None
 
-        # We have 4 actions, corresponding to "right", "up", "left", "down"
-        self.action_space = kart_action_space()
-        self.observation_space = kart_observation_space(self.agent.use_ai)
+        self.action_space = kart_action_space(enable_look_back=self.enable_look_back)
+        self.observation_space = kart_observation_space(
+            self.agent.use_ai, enable_look_back=self.enable_look_back
+        )
 
     def reset(
         self,
@@ -662,7 +681,7 @@ class STKRaceEnv(BaseSTKRaceEnv):
         if self.agent.use_ai:
             self.race_step()
         else:
-            self.race_step(get_action(action))
+            self.race_step(get_action(action, enable_look_back=self.enable_look_back))
 
         self.world_update()
 
@@ -706,11 +725,16 @@ class STKRaceMultiEnv(BaseSTKRaceEnv):
         ]
 
         self.action_space = spaces.Dict(
-            {str(ix): kart_action_space() for ix in range(len(self.agents))}
+            {
+                str(ix): kart_action_space(enable_look_back=self.enable_look_back)
+                for ix in range(len(self.agents))
+            }
         )
         self.observation_space = spaces.Dict(
             {
-                str(ix): kart_observation_space(agent.use_ai)
+                str(ix): kart_observation_space(
+                    agent.use_ai, enable_look_back=self.enable_look_back
+                )
                 for ix, agent in enumerate(self.agents)
             }
         )
@@ -769,9 +793,11 @@ class STKRaceMultiEnv(BaseSTKRaceEnv):
         assert len(actions) == len(self.agents)
         self.race_step(
             [
-                get_action(actions[str(agent_ix)])
-                for agent_ix, agent in zip(self.kart_m_indices, self.agents)
-                if not agent.use_ai
+                get_action(
+                    actions[str(agent_ix)], enable_look_back=self.enable_look_back
+                )
+                for agent_ix in self.kart_m_indices
+                if not self.agents[agent_ix].use_ai
             ]
         )
 

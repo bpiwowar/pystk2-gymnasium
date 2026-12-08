@@ -172,7 +172,7 @@ class ConstantSizedObservations(gym.ObservationWrapper):
 
 class STKDiscreteAction(STKAction):
     acceleration: int
-    steering: int
+    steer: int
 
 
 class DiscreteActionsWrapper(ActionObservationWrapper):

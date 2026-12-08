@@ -56,6 +56,11 @@ After importing `pystk2_gymnasium`, the following environments are available:
     - `track` defines the SuperTuxKart track to use (None for random). The full
       list can be found in `STKRaceEnv.TRACKS` after initialization with
       `initialize.initialize(with_graphics: bool)` has been called.
+    - `enable_look_back=True` adds a binary `look_back` action in single- and
+      multi-agent races. Set `look_back=1` and `fire=1` on the same step to
+      aim a directional item behind the kart. Set `look_back=0` to release it.
+      Requires a PySTK2 build with `Action.look_back`. The `race` and
+      `race-client` commands accept `--enable-look-back`.
     - `num_kart` defines the number of karts on the track (3 by default)
     - `max_paths` the maximum number of the (nearest) paths (a track is made of
       paths) to consider in the observation state

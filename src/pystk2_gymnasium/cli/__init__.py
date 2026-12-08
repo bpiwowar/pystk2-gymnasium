@@ -44,6 +44,11 @@ def main():
         help="Maximum number of path nodes ahead (default: unlimited)",
     )
     race_parser.add_argument(
+        "--enable-look-back",
+        action="store_true",
+        help="Expose the look_back action for directional items",
+    )
+    race_parser.add_argument(
         "--track",
         type=str,
         default=None,
@@ -206,6 +211,11 @@ def main():
         type=int,
         default=None,
         help="Maximum number of path nodes ahead (default: unlimited)",
+    )
+    client_parser.add_argument(
+        "--enable-look-back",
+        action="store_true",
+        help="Expose the look_back action for directional items",
     )
     client_parser.add_argument(
         "--track",
