@@ -389,10 +389,14 @@ up):
 - `center_path_distance`: distance to the center of the path
 - `center_path`: vector to the center of the path
 - `paths_start`, `paths_end`, `paths_width`: 3D vectors to the paths start and
-  end, and vector of their widths (scalar). The paths are sorted so that the
-  first element of the array is the current one.
+  end, and vector of their widths (scalar). The paths are ordered by graph
+  distance from the kart's current node (index 0 is the current node), including
+  alternative branches.
 - `paths_distance`: the distance of the paths starts and ends (vector of
   dimension 2)
+- `paths_edges`: directed edges `(src, dst)` between local indices in the
+  returned `paths_*` sequences, preserving STK's successor order (index 0 is
+  the main driveline)
 - `powerup`: collected power-up
 - `shield_time`
 - `skeed_factor`

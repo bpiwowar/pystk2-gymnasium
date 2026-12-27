@@ -3,7 +3,7 @@ This module contains STK-specific wrappers
 """
 
 import copy
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import gymnasium as gym
 import numpy as np
@@ -68,6 +68,7 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         state_items=5,
         state_karts=5,
         state_paths=5,
+        state_edges: Optional[int] = None,
         add_mask=False,
         **kwargs,
     ):
@@ -75,12 +76,15 @@ class ConstantSizedObservations(gym.ObservationWrapper):
 
         :param state_items: The number of items, defaults to 5
         :param state_karts: The number of karts, defaults to 5
+        :param state_paths: The number of path nodes, defaults to 5
+        :param state_edges: The number of path edges, defaults to 2 * state_paths
         """
         super().__init__(env, **kwargs)
 
         self.state_items = state_items
         self.state_karts = state_karts
         self.state_paths = state_paths
+        self.state_edges = 2 * self.state_paths if state_edges is None else state_edges
 
         # Override some keys in the observation space
         self._observation_space = space = copy.deepcopy(self.env.observation_space)
@@ -96,6 +100,12 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         )
         space["paths_end"] = spaces.Box(
             -float("inf"), float("inf"), shape=(self.state_paths, 3), dtype=np.float32
+        )
+        space["paths_edges"] = spaces.Box(
+            -1,
+            max(self.state_paths - 1, 0),
+            shape=(self.state_edges, 2),
+            dtype=np.int16,
         )
         space["items_position"] = spaces.Box(
             -float("inf"), float("inf"), shape=(self.state_items, 3), dtype=np.float32
@@ -113,6 +123,9 @@ class ConstantSizedObservations(gym.ObservationWrapper):
             space["paths_mask"] = spaces.Box(
                 0, 1, shape=(self.state_paths,), dtype=np.int8
             )
+            space["paths_edges_mask"] = spaces.Box(
+                0, 1, shape=(self.state_edges,), dtype=np.int8
+            )
             space["items_mask"] = spaces.Box(
                 0, 1, shape=(self.state_items,), dtype=np.int8
             )
@@ -124,7 +137,11 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         value = state[name]
         space = self.observation_space[name]
 
-        value = np.stack(value)
+        if len(value) == 0:
+            state[name] = np.full(space.shape, default_value, dtype=space.dtype)
+            return
+
+        value = np.asarray(np.stack(value), dtype=space.dtype)
         assert space.shape[1:] == value.shape[1:], (
             f"Shape mismatch for {name}: {space.shape} vs {value.shape}"
         )
@@ -147,6 +164,14 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         # Shallow copy
         state = {**state}
 
+        # Filter edges to keep only those whose endpoints remain after truncation
+        valid_edges = tuple(
+            edge
+            for edge in state["paths_edges"]
+            if 0 <= edge[0] < self.state_paths and 0 <= edge[1] < self.state_paths
+        )
+        state["paths_edges"] = valid_edges
+
         # Add masks
         def mask(length: int, size: int):
             v = np.zeros((size,), dtype=np.int8)
@@ -155,6 +180,7 @@ class ConstantSizedObservations(gym.ObservationWrapper):
 
         if self.add_mask:
             state["paths_mask"] = mask(len(state["paths_width"]), self.state_paths)
+            state["paths_edges_mask"] = mask(len(valid_edges), self.state_edges)
             state["items_mask"] = mask(len(state["items_type"]), self.state_items)
             state["karts_mask"] = mask(len(state["karts_position"]), self.state_karts)
 
@@ -163,6 +189,7 @@ class ConstantSizedObservations(gym.ObservationWrapper):
         self.make_tensor(state, "paths_width")
         self.make_tensor(state, "paths_start")
         self.make_tensor(state, "paths_end")
+        self.make_tensor(state, "paths_edges", default_value=-1)
         self.make_tensor(state, "items_position")
         self.make_tensor(state, "items_type")
         self.make_tensor(state, "karts_position")

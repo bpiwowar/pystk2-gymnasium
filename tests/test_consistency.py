@@ -64,82 +64,104 @@ def test_discretizer():
         assert np.abs(xhat - x) < step, f"For value {x} vs {xhat}"
 
 
-def test_path_cache_consistency():
-    """Test that PathCache returns correct path indices for different starting nodes."""
-    import heapq
-
+def test_path_cache_branches_and_edges():
+    """PathCache orders by cumulative edge distance, exposes branches, and filters ignored quads."""
     env = None
-    max_paths = 50
-
-    # Tracks known to have branches in STK
-    tracks_with_branches = ["cocoa_temple", "zengarden", "snowtuxpeak"]
+    max_paths = 20
 
     try:
         env = STKRaceEnv(max_paths=max_paths)
         env.initialize(False)
 
-        # Try to find a track with branches
-        track_name = None
-        for candidate in tracks_with_branches:
-            env.current_track = candidate
-            env.config = pystk2.RaceConfig(num_kart=1, track=candidate)
+        # Black Forest railroad fork (515 -> {516, 1696}) and Cocoa Temple fork (76 -> {77, 222})
+        # were previously hidden by the max(..., track_length / 2) priority bug.
+        for track_name, fork_node, expected_branches in [
+            ("black_forest", 515, (516, 1696)),
+            ("cocoa_temple", 76, (77, 222)),
+            ("sandtrack", 148, (149, 257)),
+        ]:
+            env.current_track = track_name
+            env.config = pystk2.RaceConfig(num_kart=1, track=track_name)
             env.warmup_race()
-            if env.path_cache.has_branches:
-                track_name = candidate
-                break
 
-        assert track_name is not None, (
-            f"No track with branches found among {tracks_with_branches}"
+            path_cache = env.path_cache
+            assert path_cache is not None
+            assert path_cache.has_branches
+
+            indices = path_cache.get_path_indices(fork_node, max_paths)
+            assert indices[0] == fork_node
+            assert len(indices) == max_paths
+            for branch_node in expected_branches:
+                assert branch_node in indices, (
+                    f"{track_name}: branch node {branch_node} missing from fork {fork_node} preview"
+                )
+
+            edges = path_cache.get_path_edges(indices)
+            local_of = {node: i for i, node in enumerate(indices)}
+            fork_outgoing = [dst for src, dst in edges if src == 0]
+            assert fork_outgoing == [local_of[b] for b in expected_branches]
+
+        # Reverse mode on gran_paradiso_island must skip direction-ignored one-way ramp quads
+        # and use a separate cache entry from forward mode.
+        env.current_track = "gran_paradiso_island"
+        env.config = pystk2.RaceConfig(
+            num_kart=1, track="gran_paradiso_island", reverse=False
         )
+        env.warmup_race()
+        fwd_cache = env.path_cache
 
-        track = env.track
-        path_cache = env.path_cache
+        env.config = pystk2.RaceConfig(
+            num_kart=1, track="gran_paradiso_island", reverse=True
+        )
+        env.warmup_race()
+        rev_cache = env.path_cache
+        assert rev_cache is not fwd_cache
 
-        # Verify path cache was created
-        assert path_cache is not None
-
-        # Test a few starting nodes
-        for start_ix in [0, 10, 50, 100]:
-            if start_ix >= path_cache.num_nodes:
-                continue
-
-            # Get cached result (with max_paths applied at query time)
-            cached_paths = path_cache.get_path_indices(start_ix, max_paths)
-
-            # Compute expected result using original algorithm
-            path_distance = track.path_distance
-            track_length = track.length
-            successors = track.successors
-
-            start_dist = path_distance[start_ix, 1]
-
-            def get_distance(ix):
-                dist = path_distance[ix, 1]
-                return max(abs(dist - start_dist), track_length / 2)
-
-            expected_paths = []
-            path_heap = [(0.0, start_ix)]
-            visited = set()
-
-            for _ in range(max_paths):
-                if not path_heap:
-                    break
-                _, ix = heapq.heappop(path_heap)
-                if ix in visited:
-                    continue
-                visited.add(ix)
-                expected_paths.append(ix)
-
-                for succ_ix in successors[ix]:
-                    if succ_ix not in visited:
-                        heapq.heappush(path_heap, (get_distance(succ_ix), succ_ix))
-
-            # Verify cached matches expected
-            assert cached_paths == expected_paths, (
-                f"PathCache mismatch for start_ix={start_ix}: "
-                f"got {cached_paths[:10]}..., expected {expected_paths[:10]}..."
-            )
-
+        # Node 126 has reverse edge 126 -> 297 into the 32 ignored forward-only ramp quads.
+        rev_indices = rev_cache.get_path_indices(126, max_paths)
+        assert all(not rev_cache.ignored[ix] for ix in rev_indices)
+        assert 297 not in rev_indices
     finally:
         if env is not None:
             env.close()
+
+
+def test_paths_edges_observation_space_and_wrappers():
+    """paths_edges matches declared spaces across full-v0, ConstantSizedObservations, and flattened-v0."""
+    from pystk2_gymnasium.stk_wrappers import ConstantSizedObservations
+
+    for env_id in (
+        "supertuxkart/full-v0",
+        "supertuxkart/simple-v0",
+        "supertuxkart/flattened-v0",
+    ):
+        env = gymnasium.make(env_id, track="black_forest", num_kart=1, max_paths=20)
+        try:
+            obs, _ = env.reset(seed=1)
+            assert env.observation_space.contains(obs), f"{env_id} obs outside space"
+            if env_id == "supertuxkart/full-v0":
+                n = len(obs["paths_start"])
+                assert len(obs["paths_edges"]) >= n - 1
+                for src, dst in obs["paths_edges"]:
+                    assert 0 <= int(src) < n and 0 <= int(dst) < n
+        finally:
+            env.close()
+
+    base_env = gymnasium.make(
+        "supertuxkart/full-v0", track="black_forest", num_kart=1, max_paths=20
+    )
+    wrapped = ConstantSizedObservations(
+        base_env, state_paths=5, state_edges=8, add_mask=True
+    )
+    try:
+        obs, _ = wrapped.reset(seed=1)
+        assert wrapped.observation_space.contains(obs)
+        assert obs["paths_edges"].shape == (8, 2)
+        assert obs["paths_edges_mask"].shape == (8,)
+        valid = obs["paths_edges"][obs["paths_edges_mask"] == 1]
+        assert len(valid) > 0
+        assert (valid >= 0).all() and (valid < 5).all()
+        padded = obs["paths_edges"][obs["paths_edges_mask"] == 0]
+        assert (padded == -1).all()
+    finally:
+        wrapped.close()
