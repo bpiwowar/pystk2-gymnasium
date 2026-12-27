@@ -21,15 +21,16 @@ from .definitions import AgentSpec
 logger = logging.getLogger("pystk2-gym")
 
 
-# Global cache: track_name -> PathCache
-_PATH_CACHE_REGISTRY: Dict[str, "PathCache"] = {}
+# Global cache: (track_name, is_reverse) -> PathCache
+_PATH_CACHE_REGISTRY: Dict[Tuple[str, bool], "PathCache"] = {}
 
 
 def get_path_cache(track_name: str, track: "pystk2.Track") -> "PathCache":
-    """Get or create a PathCache for a track (globally cached by track name)."""
-    if track_name not in _PATH_CACHE_REGISTRY:
-        _PATH_CACHE_REGISTRY[track_name] = PathCache(track)
-    return _PATH_CACHE_REGISTRY[track_name]
+    """Get or create a PathCache for a track (globally cached by track name and direction)."""
+    key = (track_name, bool(getattr(track, "is_reverse", False)))
+    if key not in _PATH_CACHE_REGISTRY:
+        _PATH_CACHE_REGISTRY[key] = PathCache(track)
+    return _PATH_CACHE_REGISTRY[key]
 
 
 class PathCache:
@@ -37,8 +38,11 @@ class PathCache:
 
     Memory-efficient iterator-based approach:
     - No per-node caching of full path lists
-    - Uses heap for correct distance-based ordering
-    - Returns an iterator that stops at max_paths or when cycling back
+    - Uses Dijkstra over true edge lengths for correct distance ordering across
+      branches, merge distance jumps, and lap wrap-around
+    - Skips direction-ignored quads (e.g. one-way jumps in reverse mode)
+    - Returns an iterator that stops at max_paths or when all reachable nodes
+      have been visited
 
     Use get_path_cache() to get a globally cached instance by track name.
     """
@@ -46,7 +50,7 @@ class PathCache:
     def __init__(self, track: "pystk2.Track"):
         """Initialize path cache for a track.
 
-        :param track: The track object with path_distance and successors
+        :param track: The track object with path_nodes, path_distance, and successors
         """
         self.num_nodes = len(track.path_distance)
         self.track = track
@@ -54,10 +58,32 @@ class PathCache:
         self.path_distance = track.path_distance
         self.track_length = track.length
 
-        # Identify branch points (for has_branches property)
+        path_ignored = getattr(track, "path_ignored", None)
+        if path_ignored is not None and len(path_ignored) == self.num_nodes:
+            self.ignored = np.asarray(path_ignored, dtype=bool)
+        else:
+            self.ignored = np.zeros(self.num_nodes, dtype=bool)
+
+        succ_distances = getattr(track, "successor_distances", None)
+        if succ_distances is not None and len(succ_distances) == self.num_nodes:
+            self.successor_distances = succ_distances
+        else:
+            path_nodes = track.path_nodes
+            self.successor_distances = [
+                [
+                    float(np.linalg.norm(path_nodes[ix][0] - path_nodes[succ][0]))
+                    for succ in self.successors[ix]
+                ]
+                for ix in range(self.num_nodes)
+            ]
+
+        # Identify branch points among active (non-ignored) successors
         self._branch_points: set = set()
         for ix in range(self.num_nodes):
-            if len(self.successors[ix]) > 1:
+            active_succs = sum(
+                1 for succ in self.successors[ix] if not self.ignored[succ]
+            )
+            if active_succs > 1:
                 self._branch_points.add(ix)
 
     @property
@@ -66,12 +92,12 @@ class PathCache:
         return len(self._branch_points) > 0
 
     def iter_path_indices(self, start_ix: int, max_paths: Optional[int] = None):
-        """Iterate over path indices starting from start_ix, ordered by distance.
+        """Iterate over path indices starting from start_ix, ordered by graph distance.
 
-        Uses heap-based traversal for correct distance ordering at branches.
-        Yields nodes in order of distance from start. Stops when:
-        - max_paths nodes have been yielded
-        - All reachable nodes visited (cycle complete)
+        Uses Dijkstra over cumulative edge lengths (``successor_distances``) so
+        both branches at a fork advance in physical distance order even across
+        spatial gaps, merge distance jumps, and lap wrap-around. Skips quads
+        flagged as ignored for the current race direction.
 
         :param start_ix: Starting node index
         :param max_paths: Maximum number of nodes to yield (None = all)
@@ -79,19 +105,12 @@ class PathCache:
         visited: set = set()
         count = 0
 
-        path_distance = self.path_distance
-        track_length = self.track_length
-        start_dist = path_distance[start_ix, 1]
-
-        def get_distance(ix: int) -> float:
-            dist = path_distance[ix, 1]
-            return max(abs(dist - start_dist), track_length / 2)
-
-        # Use heap for distance-based ordering
-        path_heap: List[Tuple[float, int]] = [(0.0, start_ix)]
+        # Heap entries: (cumulative_distance, successor_rank, node_ix).
+        # successor_rank breaks exact ties in favor of STK's main driveline (index 0).
+        path_heap: List[Tuple[float, int, int]] = [(0.0, 0, start_ix)]
 
         while path_heap and (max_paths is None or count < max_paths):
-            _, current = heapq.heappop(path_heap)
+            dist, _, current = heapq.heappop(path_heap)
 
             if current in visited:
                 continue
@@ -99,9 +118,11 @@ class PathCache:
             yield current
             count += 1
 
-            for succ in self.successors[current]:
-                if succ not in visited:
-                    heapq.heappush(path_heap, (get_distance(succ), succ))
+            for rank, (succ, step_dist) in enumerate(
+                zip(self.successors[current], self.successor_distances[current])
+            ):
+                if succ not in visited and not self.ignored[succ]:
+                    heapq.heappush(path_heap, (dist + step_dist, rank, succ))
 
     def get_path_indices(
         self, start_ix: int, max_paths: Optional[int] = None
@@ -113,6 +134,24 @@ class PathCache:
         :return: List of path indices in traversal order
         """
         return list(self.iter_path_indices(start_ix, max_paths))
+
+    def get_path_edges(self, path_indices: List[int]) -> List[Tuple[int, int]]:
+        """Return directed edges between nodes in ``path_indices`` as local index pairs.
+
+        Preserves STK's successor ordering for each source node (index 0 is the
+        main driveline) and omits edges targeting direction-ignored quads.
+        """
+        node_to_local = {
+            node_ix: local_ix for local_ix, node_ix in enumerate(path_indices)
+        }
+        edges: List[Tuple[int, int]] = []
+        for src_local, node_ix in enumerate(path_indices):
+            for succ in self.successors[node_ix]:
+                if not self.ignored[succ]:
+                    dst_local = node_to_local.get(succ)
+                    if dst_local is not None:
+                        edges.append((src_local, dst_local))
+        return edges
 
 
 @functools.lru_cache
@@ -213,6 +252,9 @@ def kart_observation_space(use_ai: bool):
             ),
             "paths_end": spaces.Sequence(
                 spaces.Box(float("-inf"), float("inf"), dtype=np.float32, shape=(3,))
+            ),
+            "paths_edges": spaces.Sequence(
+                spaces.Box(0, np.iinfo(np.int32).max, dtype=np.int32, shape=(2,))
             ),
         }
     )
@@ -517,8 +559,9 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
                 }
             }
 
-        # --- Path indices from cache ---
+        # --- Path indices and intra-window edges from cache ---
         path_indices = self.path_cache.get_path_indices(path_ix, self.max_paths)
+        path_edges = self.path_cache.get_path_edges(path_indices)
 
         # --- Path positions (vectorized) ---
         num_paths = len(path_indices)
@@ -576,6 +619,7 @@ class BaseSTKRaceEnv(gym.Env[Any, STKAction]):
             "paths_width": tuple(self.track.path_width[ix] for ix in path_indices),
             "paths_start": tuple(paths_start),
             "paths_end": tuple(paths_end),
+            "paths_edges": tuple(np.array(edge, dtype=np.int32) for edge in path_edges),
         }
 
     def render(self):
